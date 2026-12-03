@@ -15,6 +15,21 @@ class Timer {
     }
 
     static getTimers(file) { return file.timers; }
+
+    static getDurationMilliseconds(file, timerName) {
+        const duration = file.timers[timerName];
+        if (typeof duration !== 'bigint') {
+            throw new TypeError(`Timer "${timerName}" has not been completed.`);
+        }
+        return Number(duration) / 1_000_000;
+    }
+
+    static getElapsedMilliseconds(startTime) {
+        if (typeof startTime !== 'bigint') {
+            throw new TypeError('Timer start time must be a bigint.');
+        }
+        return Number(process.hrtime.bigint() - startTime) / 1_000_000;
+    }
 }
 
 

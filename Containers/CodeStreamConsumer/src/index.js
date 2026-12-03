@@ -1,6 +1,7 @@
 const express = require('express');
 const formidable = require('formidable');
 const fs = require('fs/promises');
+const path = require('path');
 const app = express();
 const PORT = 3000;
 
@@ -39,10 +40,10 @@ function getStatistics() {
 
 function lastFileTimersHTML() {
     if (!lastFile) return '';
-    output = '<p>Timers for last file processed:</p>\n<ul>\n'
+    let output = '<p>Timers for last file processed:</p>\n<ul>\n'
     let timers = Timer.getTimers(lastFile);
-    for (t in timers) {
-        output += '<li>' + t + ': ' + (timers[t] / (1000n)) + ' µs\n'
+    for (const timerName of Object.keys(timers)) {
+        output += '<li>' + timerName + ': ' + (timers[timerName] / (1000n)) + ' µs\n'
     }
     output += '</ul>\n';
     return output;
@@ -105,17 +106,81 @@ PASS = fn => d => {
 
 const STATS_FREQ = 100;
 const URL = process.env.URL || 'http://localhost:8080/';
+const PERFORMANCE_CSV_PATH = process.env.PERFORMANCE_CSV_PATH || '/data/performance.csv';
+const PERFORMANCE_CSV_HEADER = [
+    'processed_files',
+    'detected_clones',
+    'last_processing_time_ms',
+    'last_matching_time_ms',
+    'average_processing_time_last_100_ms',
+    'average_matching_time_last_100_ms',
+    'heap_used_mib',
+    'rss_mib',
+    'elapsed_processing_time_ms'
+].join(',');
+const MEBIBYTE = 1024 * 1024;
+const applicationStartTime = process.hrtime.bigint();
 var lastFile = null;
+// Keep only batch sums to bound memory use.
+let processingTimeWindowMs = 0;
+let matchingTimeWindowMs = 0;
+let csvWriteQueue = Promise.resolve();
 
-function maybePrintStatistics(file, cloneDetector, cloneStore) {
-    if (0 == cloneDetector.numberOfProcessedFiles % STATS_FREQ) {
-        console.log('Processed', cloneDetector.numberOfProcessedFiles, 'files and found', cloneStore.numberOfClones, 'clones.');
-        let timers = Timer.getTimers(file);
-        let str = 'Timers for last file processed: ';
-        for (t in timers) {
-            str += t + ': ' + (timers[t] / (1000n)) + ' µs '
+async function appendPerformanceStats(values) {
+    await fs.mkdir(path.dirname(PERFORMANCE_CSV_PATH), { recursive: true });
+    const csvFile = await fs.open(PERFORMANCE_CSV_PATH, 'a+');
+    try {
+        if ((await csvFile.stat()).size === 0) {
+            await csvFile.writeFile(PERFORMANCE_CSV_HEADER + '\n');
         }
-        console.log(str);
+        await csvFile.writeFile(values.join(',') + '\n');
+    } finally {
+        await csvFile.close();
+    }
+}
+
+function queuePerformanceStats(values) {
+    const write = csvWriteQueue.then(
+        () => appendPerformanceStats(values),
+        () => appendPerformanceStats(values)
+    );
+    csvWriteQueue = write;
+    return write;
+}
+
+async function maybePrintStatistics(file, cloneDetector, cloneStore) {
+    const lastProcessingTimeMs = Timer.getDurationMilliseconds(file, 'total');
+    const lastMatchingTimeMs = Timer.getDurationMilliseconds(file, 'match');
+    processingTimeWindowMs += lastProcessingTimeMs;
+    matchingTimeWindowMs += lastMatchingTimeMs;
+
+    const processedFiles = cloneDetector.numberOfProcessedFiles;
+    if (processedFiles % STATS_FREQ === 0) {
+        const averageProcessingTimeMs = processingTimeWindowMs / STATS_FREQ;
+        const averageMatchingTimeMs = matchingTimeWindowMs / STATS_FREQ;
+        processingTimeWindowMs = 0;
+        matchingTimeWindowMs = 0;
+
+        const memory = process.memoryUsage();
+        const csvValues = [
+            processedFiles,
+            cloneStore.numberOfClones,
+            lastProcessingTimeMs.toFixed(3),
+            lastMatchingTimeMs.toFixed(3),
+            averageProcessingTimeMs.toFixed(3),
+            averageMatchingTimeMs.toFixed(3),
+            (memory.heapUsed / MEBIBYTE).toFixed(3),
+            (memory.rss / MEBIBYTE).toFixed(3),
+            Timer.getElapsedMilliseconds(applicationStartTime).toFixed(3)
+        ];
+        await queuePerformanceStats(csvValues);
+
+        console.log('Processed', processedFiles, 'files and found', cloneStore.numberOfClones, 'clones.');
+        console.log(
+            'Last file processing:', lastProcessingTimeMs.toFixed(3), 'ms;',
+            'matching:', lastMatchingTimeMs.toFixed(3), 'ms.'
+        );
+        console.log('Performance statistics written to', PERFORMANCE_CSV_PATH);
         console.log('List of found clones available at', URL);
     }
 
@@ -141,13 +206,13 @@ function processFile(filename, contents) {
 
         .then( (file) => cd.storeFile(file) )
         .then( (file) => Timer.endTimer(file, 'total') )
-        .then( PASS( (file) => lastFile = file ))
-        .then( PASS( (file) => maybePrintStatistics(file, cd, cloneStore) ))
-    // TODO Store the timers from every file (or every 10th file), create a new landing page /timers
-    // and display more in depth statistics there. Examples include:
-    // average times per file, average times per last 100 files, last 1000 files.
-    // Perhaps throw in a graph over all files.
-        .catch( console.log );
+        .then( (file) => {
+            lastFile = file;
+            return maybePrintStatistics(file, cd, cloneStore);
+        })
+        .catch(error => {
+            console.error('File processing failed:', error);
+        });
 };
 
 /*

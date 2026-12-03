@@ -18,6 +18,7 @@ services:
     image: csconsumer
     volumes:
       - ./Containers/CodeStreamConsumer/src:/app/src
+      - ./Containers/CodeStreamConsumer/data:/data
     ports:
       - 8080:3000
 volumes:
